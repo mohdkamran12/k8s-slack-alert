@@ -1,0 +1,46 @@
+alertmanager:
+  alertmanagerSpec:
+    secrets: [slack-webhook]
+  config:
+    route:
+      receiver: "null"
+      group_by: [alertname, namespace]
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+      routes:
+        - receiver: slack
+          matchers: ['alertname=~"NodeDown|PodDown"']
+    receivers:
+      - name: "null"
+      - name: slack
+        slack_configs:
+          - api_url_file: /etc/alertmanager/secrets/slack-webhook/url
+            send_resolved: true
+            title: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+            text: |-
+              {{ range .Alerts }}{{ .Annotations.summary }}
+              Namespace: {{ if .Labels.namespace }}{{ .Labels.namespace }}{{ else }}cluster-wide{{ end }}
+              {{ end }}
+additionalPrometheusRulesMap:
+  slack-alerts:
+    groups:
+      - name: slack-alerts
+        rules:
+          - alert: NodeDown
+            expr: max by (node) (kube_node_status_condition{condition="Ready",status="true"}) == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: 'Node {{ $labels.node }} is down'
+          - alert: PodDown
+            expr: |-
+              max by (namespace, pod) (kube_pod_status_phase{phase=~"Pending|Failed|Unknown"}) == 1
+              or
+              max by (namespace, pod) (max_over_time(kube_pod_container_status_waiting_reason{reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull"}[2m])) == 1
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: 'Pod {{ $labels.pod }} is down'
