@@ -46,10 +46,10 @@ helm repo add prometheus-community https://prometheus-community.github.io/helm-c
 helm repo update
 ```
 
-Get the files (replace the two placeholders):
+Get the files (use `git pull` inside `alerts` if it already exists):
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git alerts
+git clone https://github.com/mohdkamran12/k8s-slack-alert.git alerts
 cd alerts
 ```
 
@@ -88,6 +88,30 @@ kubectl get pods -n observability
 
 Wait until all pods are `Running`.
 
+### If Grafana was already exposed with `kubectl patch`
+
+The plain upgrade fails with `LoadBalancerSourceRanges: Forbidden`. Use this instead, with your current public IP:
+
+```bash
+IP=YOUR_IP
+helm upgrade --install prometheus prometheus-community/kube-prometheus-stack \
+  -n observability -f helm/alerting-values.yaml \
+  --set grafana.service.type=LoadBalancer \
+  --set "grafana.service.loadBalancerSourceRanges={$IP/32}"
+```
+
+### Remove an older alert rule
+
+An earlier `my-alerts` rule causes duplicate alerts:
+
+```bash
+kubectl delete prometheusrule prometheus-kube-prometheus-my-alerts \
+  -n observability --ignore-not-found
+kubectl get prometheusrule -n observability | grep -E "my-alerts|slack-alerts"
+```
+
+Only `slack-alerts` should be listed.
+
 ## 5. Test the Alertmanager to Slack path
 
 This pushes a fake alert, without breaking anything.
@@ -122,41 +146,69 @@ The **RESOLVED** message can take about 5 minutes.
 
 ## 7. Test the node alert
 
-**This really breaks one node.** Use a practice cluster with at least 2 nodes. Apps on that node are disrupted.
+**This really breaks one node.** Take your other screenshots first. Apps on that node are disrupted.
 
-See which nodes run the monitoring pods:
+### 7.1 Check the nodes
+
+All nodes should be `Ready`, and there must be at least 2.
 
 ```bash
-kubectl get pods -n observability -o wide
 kubectl get nodes
+kubectl get pods -n observability -o wide
 ```
 
-Pick a node that runs **no** Prometheus, Alertmanager or kube-state-metrics pod:
+### 7.2 Pick a safe node
+
+This picks a node without Prometheus, Alertmanager or kube-state-metrics:
 
 ```bash
-NODE=<node-name>
-ID=$(kubectl get node $NODE -o jsonpath='{.spec.providerID}' | awk -F/ '{print $NF}')
-echo $ID
+BUSY=$(kubectl get pods -n observability -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.nodeName}{"\n"}{end}' \
+  | grep -E '^(alertmanager-|prometheus-prometheus-kube|prometheus-kube-state)' | awk '{print $2}')
+NODE=$(kubectl get nodes -o name | sed 's|node/||' | grep -vxF "$BUSY" | head -1)
+ID=$(kubectl get node "$NODE" -o jsonpath='{.spec.providerID}' | awk -F/ '{print $NF}')
+echo "Node: $NODE  Instance: $ID"
+```
+
+If `Node:` is empty, stop: every node runs a monitoring pod.
+Write down the instance ID in case CloudShell restarts.
+
+### 7.3 Stop the node agent
+
+```bash
 kubectl debug node/$NODE -n default -it --image=ubuntu --profile=sysadmin -- \
   chroot /host systemctl stop kubelet
 ```
 
-The terminal may hang; press `Ctrl+C`. Then:
+The terminal may hang; press `Ctrl+C`.
+
+### 7.4 Watch the alert
 
 ```bash
 kubectl get nodes -w
 ```
 
-The node becomes `NotReady` and Slack alerts after about 2 minutes.
+After the node shows `NotReady`, press `Ctrl+C` and wait about 2 minutes.
 
-Recover by terminating the instance. The node group creates a replacement:
+- **Slack:** `[FIRING] NodeDown`, `Node <name> is down`
+- **Grafana:** **Slack Alerts Overview** with namespace **All** shows **Nodes not ready: 1**
+
+Take both screenshots. `PodDown` alerts for the debug pod are normal here.
+
+### 7.5 Recover
 
 ```bash
 aws ec2 terminate-instances --region ap-southeast-2 --instance-ids $ID
-kubectl get pods -n default
+kubectl get nodes -w
 ```
 
-Delete the leftover `node-debugger-...` pod with `kubectl delete pod <name> -n default`.
+The node group creates a replacement in a few minutes. Press `Ctrl+C` when all nodes are `Ready`.
+Slack then shows `[RESOLVED] NodeDown`.
+
+```bash
+kubectl get pods -n default
+kubectl delete pod <node-debugger-pod-name> -n default
+kubectl get pods -A | grep -v Running
+```
 
 ## 8. View in Grafana
 
